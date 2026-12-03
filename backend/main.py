@@ -176,4 +176,5 @@ app.mount("/static", StaticFiles(directory=FRONTEND), name="static")
 
 @app.get("/")
 def index():
-    return FileResponse(FRONTEND / "index.html")
+    # no-cache: browsers re-check the page on every load, so UI changes show up immediately
+    return FileResponse(FRONTEND / "index.html", headers={"Cache-Control": "no-cache"})
