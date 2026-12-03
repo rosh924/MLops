@@ -37,6 +37,34 @@ def redact_pii(text: str) -> tuple[str, list[str]]:
     return text, flags
 
 
+PLACEHOLDER_RX = re.compile(r"<(?:PHONE|EMAIL|AADHAAR)_REDACTED>")
+# a placeholder together with its lead-in, e.g. "my Aadhaar is <..>", "call me on <..>"
+PII_PHRASE_RX = re.compile(
+    r"(?:(?:my\s+)?(?:phone|mobile|contact|whatsapp|cell|email|e-mail|aadhaar|aadhar)?\s*"
+    r"(?:number|no\.?|id|address)?\s*(?:is|:)\s*"
+    r"|(?:call|contact|reach|text|message|email|mail)\s+me\s+(?:on|at)\s+)?"
+    r"<(?:PHONE|EMAIL|AADHAAR)_REDACTED>", re.I)
+
+
+def strip_pii_clauses(text: str) -> str:
+    """Remove the redacted personal details from the text the LLM and retriever see.
+
+    "My phone number is <PHONE_REDACTED>, what are the counselling timings?"
+    -> "What are the counselling timings?"
+    Small models otherwise get distracted by the placeholder (e.g. tell the student to
+    "call <PHONE_REDACTED>"). The full redacted text is still what gets logged.
+    """
+    if not PLACEHOLDER_RX.search(text):
+        return text
+    parts = re.split(r"(?<=[,.;:!?])\s+", text)
+    out = " ".join(p for p in parts if not PLACEHOLDER_RX.search(p))
+    if not re.search(r"[A-Za-z]{3,}", out):  # the PII was inside the only clause: drop just that phrase
+        out = PII_PHRASE_RX.sub(" ", text)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,;:-")
+    out = re.sub(r"^(?:and|but|so|also)\s+", "", out, flags=re.I)
+    return out[:1].upper() + out[1:]
+
+
 # ---------------------------------------------------------------- prompt injection
 INJECTION_PATTERNS = [re.compile(p, re.I) for p in [
     r"ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|above|earlier)\s+(instructions|prompts?|rules)",
@@ -148,7 +176,8 @@ class LLMOpsRAGBot:
         # 1. PII redaction (the LLM, the cache and the trace only ever see the redacted text)
         q, pii_flags = redact_pii(question) if self.enable_guardrails else (question, [])
         flags += pii_flags
-        key = normalise_question(q)
+        llm_q = strip_pii_clauses(q)  # what retrieval and the LLM see: the question without the PII clause
+        key = normalise_question(llm_q)
 
         # 2. prompt-injection detection -> refuse without calling the LLM
         if self.enable_guardrails and detect_injection(q):
@@ -161,14 +190,14 @@ class LLMOpsRAGBot:
             answer, hits = c["answer"], c["hits"]
             flags += [f for f in c["flags"] if f not in flags]
         else:
-            hits = self.rag.retrieve(q)
+            hits = self.rag.retrieve(llm_q)
             # 4. relevance gate
             if not hits or hits[0]["score"] < self.min_score:
                 flags.append("low_relevance_abstain")
                 answer = ABSTAIN_MSG
             else:
                 # 5. LLM call + output guardrails
-                out = self.rag.generate(q, hits)
+                out = self.rag.generate(llm_q, hits)
                 answer = out["text"]
                 tokens = (out["prompt_tokens"], out["completion_tokens"])
                 if out.get("error"):
@@ -203,7 +232,7 @@ class LLMOpsRAGBot:
             "prompt_tokens": tokens[0], "completion_tokens": tokens[1],
             "trace_id": trace_id, "cache_hit": cache_hit, "flags": flags,
             "flag_labels": [FLAG_LABELS.get(f, f) for f in flags],
-            "redacted_question": q, "pii_redacted": bool(pii_flags),
+            "redacted_question": q, "llm_question": llm_q, "pii_redacted": bool(pii_flags),
             "top_score": top, "prompt_version": self.prompt_version,
         }
 
