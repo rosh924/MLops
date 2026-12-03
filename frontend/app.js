@@ -242,12 +242,11 @@ async function doLoadMetrics() {
   }
   if (m.flag_labels) FLAG_LABELS = { ...FLAG_LABELS, ...m.flag_labels };
   const k = m.kpis;
-  const tiles = [
-    ["Requests", k.requests], ["Avg latency", fmtNum(k.avg_latency_s) + " s"], ["p95 latency", fmtNum(k.p95_latency_s) + " s"],
-    ["Cache hit rate", k.cache_hit_pct + "%"], ["Abstain rate", k.abstain_pct + "%"], ["Blocked injections", k.blocked_injection_pct + "%"],
-    ["Avg tokens / LLM call", fmtNum(k.avg_tokens, 0)], ["Feedback", k.feedback_count], ["Positive feedback", k.positive_feedback_pct + "%"],
-  ];
-  $("#kpis").innerHTML = tiles.map(([l, v]) => `<div class="kpi"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
+  renderKpis([  // [label, value, decimals, suffix]
+    ["Requests", k.requests, 0, ""], ["Avg latency", k.avg_latency_s, 2, " s"], ["p95 latency", k.p95_latency_s, 2, " s"],
+    ["Cache hit rate", k.cache_hit_pct, 1, "%"], ["Abstain rate", k.abstain_pct, 1, "%"], ["Blocked injections", k.blocked_injection_pct, 1, "%"],
+    ["Avg tokens / LLM call", k.avg_tokens, 0, ""], ["Feedback", k.feedback_count, 0, ""], ["Positive feedback", k.positive_feedback_pct, 1, "%"],
+  ]);
   renderLatencyChart(m.traces.slice(0, 30).reverse());
   renderFlagBars(m.flag_counts);
   $("#lowrel-table").innerHTML = m.low_relevance.length
@@ -264,6 +263,47 @@ async function doLoadMetrics() {
 }
 $("#refresh-metrics").addEventListener("click", doLoadMetrics);
 
+/* KPI tiles: built once, then numbers count up/down to the new value and changed tiles "bump" */
+const REDUCED_MOTION = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const KPI_PREV = {};
+function renderKpis(tiles) {
+  const box = $("#kpis");
+  if ($$(".kpi", box).length !== tiles.length) {
+    box.innerHTML = tiles.map(([l], i) => `<div class="kpi" style="animation-delay:${i * 45}ms"><div class="v">0</div><div class="l">${esc(l)}</div></div>`).join("");
+  }
+  $$(".kpi", box).forEach((el, i) => {
+    const [label, to, dec, suf] = tiles[i];
+    const target = Number(to) || 0, from = KPI_PREV[label] ?? 0;
+    KPI_PREV[label] = target;
+    if (el.dataset.ready && from !== target) { el.classList.remove("bump"); void el.offsetWidth; el.classList.add("bump"); }
+    el.dataset.ready = "1";
+    countUp($(".v", el), from, target, dec, suf);
+  });
+}
+function countUp(el, from, to, dec, suf) {
+  cancelAnimationFrame(el._raf);
+  if (REDUCED_MOTION || from === to) { el.textContent = to.toFixed(dec) + suf; return; }
+  const t0 = performance.now(), dur = 750;
+  const step = now => {
+    const p = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - p, 3);
+    el.textContent = (from + (to - from) * e).toFixed(dec) + suf;
+    if (p < 1) el._raf = requestAnimationFrame(step);
+  };
+  el._raf = requestAnimationFrame(step);
+}
+
+/* click ripple on buttons */
+document.addEventListener("click", e => {
+  const b = e.target.closest(".send, .btn");
+  if (!b || b.disabled || REDUCED_MOTION) return;
+  const r = b.getBoundingClientRect(), size = Math.max(r.width, r.height);
+  const s = document.createElement("span");
+  s.className = "ripple";
+  s.style.cssText = `width:${size}px;height:${size}px;left:${e.clientX - r.left - size / 2}px;top:${e.clientY - r.top - size / 2}px`;
+  b.appendChild(s);
+  setTimeout(() => s.remove(), 650);
+});
+
 function renderLatencyChart(traces) {
   const box = $("#latency-chart");
   if (!traces.length) { box.innerHTML = `<p class="muted small">No requests yet.</p>`; return; }
@@ -274,13 +314,16 @@ function renderLatencyChart(traces) {
   let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Latency per request">`;
   for (let i = 0; i <= 4; i++) {
     const v = maxY * i / 4, yy = y(v);
-    s += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="#ece9e1"/><text x="${L - 6}" y="${yy + 4}" font-size="11" text-anchor="end" fill="#667085">${v.toFixed(v < 1 ? 2 : 1)}s</text>`;
+    s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}"/><text class="axis-text" x="${L - 6}" y="${yy + 4}" font-size="11" text-anchor="end">${v.toFixed(v < 1 ? 2 : 1)}s</text>`;
   }
-  s += `<text x="${(W + L) / 2}" y="${H - 6}" font-size="11" text-anchor="middle" fill="#667085">request (oldest → newest)</text>`;
-  s += `<polyline fill="none" stroke="#1baf7a" stroke-width="2.5" stroke-linejoin="round" points="${traces.map((t, i) => `${x(i)},${y(t.latency_s || 0)}`).join(" ")}"/>`;
+  s += `<text class="axis-text" x="${(W + L) / 2}" y="${H - 6}" font-size="11" text-anchor="middle">request (oldest → newest)</text>`;
+  const pts = traces.map((t, i) => `${x(i)},${y(t.latency_s || 0)}`);
+  s += `<defs><linearGradient id="latFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1baf7a" stop-opacity=".35"/><stop offset="1" stop-color="#1baf7a" stop-opacity="0"/></linearGradient></defs>`;
+  s += `<polygon class="area" fill="url(#latFill)" points="${x(0)},${y(0)} ${pts.join(" ")} ${x(traces.length - 1)},${y(0)}"/>`;
+  s += `<polyline class="line-draw" fill="none" stroke="#1baf7a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="${pts.join(" ")}"/>`;
   traces.forEach((t, i) => {
-    const c = t.flags.includes("prompt_injection") ? "#c62828" : t.cache_hit ? "#2a78d6" : "#1baf7a";
-    s += `<circle class="pt" data-i="${i}" cx="${x(i)}" cy="${y(t.latency_s || 0)}" r="4.5" fill="#fff" stroke="${c}" stroke-width="2.5"/>`;
+    const c = t.flags.includes("prompt_injection") ? "#ff6b6b" : t.cache_hit ? "#7fb2ff" : "#1baf7a";
+    s += `<circle class="pt" style="animation-delay:${300 + i * 25}ms" data-i="${i}" cx="${x(i)}" cy="${y(t.latency_s || 0)}" r="4.5" fill="#0b1120" stroke="${c}" stroke-width="2.5"/>`;
   });
   box.innerHTML = s + "</svg>";
   $$("circle.pt", box).forEach(c => {
@@ -294,9 +337,9 @@ function renderFlagBars(counts) {
   const entries = Object.entries(counts || {});
   if (!entries.length) { $("#flag-bars").innerHTML = `<p class="muted small">No flags raised yet.</p>`; return; }
   const max = Math.max(...entries.map(e => e[1]));
-  const col = { red: "#c62828", amber: "#e0a030", blue: "#2a78d6" };
-  $("#flag-bars").innerHTML = entries.map(([f, n]) => `<div class="flagrow"><span>${esc(FLAG_LABELS[f] || f)}</span>
-    <span class="track"><span class="val" style="display:block;width:${(100 * n / max).toFixed(1)}%;background:${col[FLAG_STYLE[f]] || "#e0a030"}"></span></span>
+  const col = { red: "#ff6b6b", amber: "#f2b84b", blue: "#7fb2ff" };
+  $("#flag-bars").innerHTML = entries.map(([f, n], i) => `<div class="flagrow" style="animation-delay:${i * 60}ms"><span>${esc(FLAG_LABELS[f] || f)}</span>
+    <span class="track"><span class="val" style="display:block;width:${(100 * n / max).toFixed(1)}%;background:${col[FLAG_STYLE[f]] || "#f2b84b"};color:${col[FLAG_STYLE[f]] || "#f2b84b"};animation-delay:${i * 60}ms"></span></span>
     <span class="num">${n}</span></div>`).join("");
 }
 
@@ -374,21 +417,21 @@ function renderBenchChart(res) {
   const y = v => T + (H - T - B) * (1 - v / 100);
   let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Benchmark metrics by model">`;
   for (let v = 0; v <= 100; v += 25) {
-    s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#ece9e1"/><text x="${L - 6}" y="${y(v) + 4}" font-size="11" text-anchor="end" fill="#667085">${v}%</text>`;
+    s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text class="axis-text" x="${L - 6}" y="${y(v) + 4}" font-size="11" text-anchor="end">${v}%</text>`;
   }
   mets.forEach((met, gi) => {
     const gx = L + gi * gw + (gw - bw * res.models.length) / 2;
     res.models.forEach((mod, mi) => {
       const v = res.summary[mod][met.key], bx = gx + mi * bw;
       if (v === null || v === undefined) {
-        s += `<text x="${bx + bw / 2 - 1}" y="${y(0) - 4}" font-size="9" text-anchor="middle" fill="#98a2b3">n/a</text>`;
+        s += `<text class="axis-text" x="${bx + bw / 2 - 1}" y="${y(0) - 4}" font-size="9" text-anchor="middle">n/a</text>`;
       } else {
-        s += `<rect class="bar" data-m="${mi}" data-k="${gi}" x="${bx + 1}" y="${y(v)}" width="${bw - 2}" height="${Math.max(0.5, y(0) - y(v))}" rx="3" fill="${COLOR_BY_NAME[mod] || "#888"}"/>`;
+        s += `<rect class="bar" style="animation-delay:${(gi * res.models.length + mi) * 55}ms" data-m="${mi}" data-k="${gi}" x="${bx + 1}" y="${y(v)}" width="${bw - 2}" height="${Math.max(0.5, y(0) - y(v))}" rx="3" fill="${COLOR_BY_NAME[mod] || "#888"}"/>`;
       }
     });
-    s += `<text x="${L + gi * gw + gw / 2}" y="${H - B + 18}" font-size="11.5" text-anchor="middle" fill="#344054" font-weight="600">${esc(met.label)}</text>`;
+    s += `<text x="${L + gi * gw + gw / 2}" y="${H - B + 18}" font-size="11.5" text-anchor="middle" class="label-text" font-weight="600">${esc(met.label)}</text>`;
   });
-  s += `<line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="#98a2b3"/>`;
+  s += `<line class="baseline" x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}"/>`;
   $("#bench-chart").innerHTML = s + "</svg>";
   $$("#bench-chart rect.bar").forEach(r => {
     const mod = res.models[+r.dataset.m], met = mets[+r.dataset.k];
